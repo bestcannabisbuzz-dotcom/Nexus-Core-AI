@@ -1,14 +1,98 @@
+export interface SavedCustomProviderConfig {
+  provider: Exclude<AIProviderConfig["provider"], "puter">;
+  apiKey: string;
+  customBaseUrl?: string;
+  model?: string;
+}
+
 export interface AIProviderConfig {
   provider: "puter" | "gemini" | "openai" | "anthropic" | "custom";
   apiKey?: string;
   customBaseUrl?: string;
   model?: string;
+  savedCustomProvider?: SavedCustomProviderConfig;
 }
 
 export interface AIModelResult {
   text?: string;
   error?: string;
   canSwitchToPuter?: boolean;
+}
+
+export function getProviderLabel(provider: AIProviderConfig["provider"]): string {
+  switch (provider) {
+    case "puter":
+      return "Puter.js";
+    case "gemini":
+      return "Google Gemini";
+    case "openai":
+      return "OpenAI";
+    case "anthropic":
+      return "Anthropic";
+    case "custom":
+      return "Custom AI";
+  }
+}
+
+export function getAlternateConfiguredProvider(
+  config: AIProviderConfig
+): AIProviderConfig | null {
+  if (config.provider !== "puter") {
+    const saved =
+      config.apiKey?.trim() &&
+      (config.provider !== "custom" || config.customBaseUrl?.trim())
+        ? {
+            provider: config.provider,
+            apiKey: config.apiKey,
+            customBaseUrl: config.customBaseUrl,
+            model: config.model,
+          }
+        : config.savedCustomProvider;
+    return {
+      provider: "puter",
+      ...(saved ? { savedCustomProvider: saved } : {}),
+    };
+  }
+
+  const saved = config.savedCustomProvider;
+  if (
+    saved &&
+    saved.apiKey?.trim() &&
+    (saved.provider !== "custom" || saved.customBaseUrl?.trim())
+  ) {
+    return {
+      provider: saved.provider,
+      apiKey: saved.apiKey,
+      customBaseUrl: saved.customBaseUrl,
+      model: saved.model,
+      savedCustomProvider: saved,
+    };
+  }
+  return null;
+}
+
+export function buildSwitchedToPuterConfig(config: AIProviderConfig): AIProviderConfig {
+  if (
+    config.provider !== "puter" &&
+    config.apiKey?.trim() &&
+    (config.provider !== "custom" || config.customBaseUrl?.trim())
+  ) {
+    return {
+      provider: "puter",
+      savedCustomProvider: {
+        provider: config.provider,
+        apiKey: config.apiKey,
+        customBaseUrl: config.customBaseUrl,
+        model: config.model,
+      },
+    };
+  }
+  return {
+    provider: "puter",
+    ...(config.savedCustomProvider
+      ? { savedCustomProvider: config.savedCustomProvider }
+      : {}),
+  };
 }
 
 export async function callAIModel(

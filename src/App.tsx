@@ -19,7 +19,13 @@ import {
   X,
   AlertTriangle,
 } from "lucide-react";
-import { callAIModel, AIProviderConfig } from "./aiProvider";
+import {
+  callAIModel,
+  AIProviderConfig,
+  buildSwitchedToPuterConfig,
+  getAlternateConfiguredProvider,
+  getProviderLabel,
+} from "./aiProvider";
 import { useOnlineStatus } from "./hooks/useOnlineStatus";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
@@ -27,6 +33,8 @@ import {
   PresetTaskLibrary,
   PresetLibraryHandle,
 } from "./components/PresetTaskLibrary";
+import { MacroWriter, MacroWriterHandle } from "./components/MacroWriter";
+import { ImportedMacroTemplate, MacroDraft } from "./macroWriter";
 import { PRESET_TASKS, PresetDraftRecord } from "./presets";
 import {
   DEVICE_KEYS,
@@ -53,6 +61,7 @@ interface AutomationAction {
   name: string;
   type: ActionType;
   target: string;
+  webhookText?: string;
   status: "Draft" | "Approved";
 }
 
@@ -60,6 +69,8 @@ interface ChatMessage {
   role: "user" | "nexus";
   text: string;
   canSwitchToPuter?: boolean;
+  altProviderConfig?: AIProviderConfig;
+  retryUserText?: string;
 }
 
 interface AuditLogEntry {
@@ -102,12 +113,27 @@ const ACTION_TYPE_LABELS: Record<ActionType, string> = {
 };
 
 const ACTION_TARGET_HINTS: Record<ActionType, string> = {
-  open_app: "App link or package name (e.g. com.android.chrome)",
+  open_app: "MacroDroid webhook trigger name (e.g. open_chrome)",
   open_link: "Full website address (e.g. https://www.google.com)",
   set_reminder: "Reminder text (e.g. Take evening medication)",
   speak_text: "Sentence to read aloud",
   macrodroid_webhook: "Webhook trigger name (e.g. lights_on)",
 };
+
+const MACRODROID_SETUP_STEPS = [
+  "Step 1 of 4: Open MacroDroid on your Android phone and tap Add Macro.",
+  "Step 2 of 4: Add a trigger, choose Connectivity, then Webhook URL. Enter a short trigger name like nexus_test and copy the base address before the last slash.",
+  "Step 3 of 4: Add an action in MacroDroid, such as Show Notification or Speak Text, then name and save your macro.",
+  "Step 4 of 4: Paste your webhook base address in the box above, tap Save on this device, and tap Test Webhook to check it.",
+];
+
+const ALLOWED_ACTION_TYPES: ActionType[] = [
+  "open_app",
+  "open_link",
+  "set_reminder",
+  "speak_text",
+  "macrodroid_webhook",
+];
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -120,8 +146,16 @@ export default function App() {
     text: string;
   } | null>(null);
   const [liveTranscript, setLiveTranscript] = useState("");
+  const [awaitingCommand, setAwaitingCommand] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<AutomationAction | null>(null);
   const isHandsFreeRef = useRef(false);
   const retryCountRef = useRef(0);
+  const awaitingCommandRef = useRef(false);
+  const awaitingTimerRef = useRef<number | null>(null);
+  const pendingApprovalRef = useRef<AutomationAction | null>(null);
+  const isSpeakingRef = useRef(false);
+  const speechTokenRef = useRef(0);
+  const restartTimerRef = useRef<number | null>(null);
 
   // Device-only settings (never sent to Puter.js, never logged)
   const [aiConfig, setAiConfig] = useState<AIProviderConfig>(() =>
@@ -138,6 +172,13 @@ export default function App() {
   const [showWebhookUrl, setShowWebhookUrl] = useState(false);
   const [webhookNotice, setWebhookNotice] = useState<{
     tone: "success" | "error";
+    text: string;
+  } | null>(null);
+  const [macroGuideStep, setMacroGuideStep] = useState<number | null>(null);
+  const [testTriggerName, setTestTriggerName] = useState("nexus_test");
+  const [isTestingWebhook, setIsTestingWebhook] = useState(false);
+  const [testNotice, setTestNotice] = useState<{
+    tone: "info" | "success" | "error";
     text: string;
   } | null>(null);
 
@@ -165,19 +206,39 @@ export default function App() {
   const [presetPrompts, setPresetPrompts] = useState<Record<string, string>>(() =>
     readLocalJSON<Record<string, string>>(PUTER_KEYS.presetPrompts, {})
   );
+  const [macroTemplates, setMacroTemplates] = useState<ImportedMacroTemplate[]>(() =>
+    readLocalJSON<ImportedMacroTemplate[]>(PUTER_KEYS.macroTemplates, [])
+  );
+  const [macroDrafts, setMacroDrafts] = useState<MacroDraft[]>(() =>
+    readLocalJSON<MacroDraft[]>(PUTER_KEYS.macroDrafts, [])
+  );
   const [puterSynced, setPuterSynced] = useState(false);
 
   const [input, setInput] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "actions" | "presets" | "chat" | "logs" | "settings"
+    "actions" | "presets" | "writer" | "chat" | "logs" | "settings"
   >("actions");
 
   const [isCreating, setIsCreating] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formName, setFormName] = useState("");
-  const [formType, setFormType] = useState<ActionType>("open_app");
+  const [formType, setFormType] = useState<ActionType>("macrodroid_webhook");
   const [formTarget, setFormTarget] = useState("");
+  const [formWebhookText, setFormWebhookText] = useState("");
+  const [incomingEvent, setIncomingEvent] = useState<{
+    event: "done" | "failed";
+    name: string;
+    message: string;
+  } | null>(null);
+  const [aiActionPrompt, setAiActionPrompt] = useState("");
+  const [isDraftingAction, setIsDraftingAction] = useState(false);
+  const [aiDraftNotice, setAiDraftNotice] = useState<{
+    tone: "info" | "success" | "error";
+    text: string;
+    altProviderConfig?: AIProviderConfig | null;
+    pendingDescription?: string;
+  } | null>(null);
 
   const messagesRef = useRef(messages);
   const actionsRef = useRef(actions);
@@ -185,13 +246,27 @@ export default function App() {
   const aiConfigRef = useRef(aiConfig);
   const flirtingRef = useRef(flirtingEnabled);
   const webhookBaseUrlRef = useRef(webhookBaseUrl);
+  const webhookInputRef = useRef(webhookInput);
+  const macroGuideStepRef = useRef(macroGuideStep);
+  const testTriggerNameRef = useRef(testTriggerName);
+  const formRef = useRef({
+    formName,
+    formType,
+    formTarget,
+    formWebhookText,
+    editingId,
+    isCreating,
+  });
   const chatEndRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<any>(null);
   const isStartedRef = useRef(false);
   const pausedForDictationRef = useRef(false);
   const presetLibraryRef = useRef<PresetLibraryHandle>(null);
+  const macroWriterRef = useRef<MacroWriterHandle>(null);
   const handleVoiceCommandRef = useRef<(cmd: string) => void>(() => {});
   const puterHydratedRef = useRef(false);
+  const handledIncomingRef = useRef(false);
+  const incomingLogRef = useRef<AuditLogEntry | null>(null);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -226,6 +301,33 @@ export default function App() {
   useEffect(() => {
     webhookBaseUrlRef.current = webhookBaseUrl;
   }, [webhookBaseUrl]);
+
+  useEffect(() => {
+    webhookInputRef.current = webhookInput;
+  }, [webhookInput]);
+
+  useEffect(() => {
+    pendingApprovalRef.current = pendingApproval;
+  }, [pendingApproval]);
+
+  useEffect(() => {
+    macroGuideStepRef.current = macroGuideStep;
+  }, [macroGuideStep]);
+
+  useEffect(() => {
+    testTriggerNameRef.current = testTriggerName;
+  }, [testTriggerName]);
+
+  useEffect(() => {
+    formRef.current = {
+      formName,
+      formType,
+      formTarget,
+      formWebhookText,
+      editingId,
+      isCreating,
+    };
+  }, [formName, formType, formTarget, formWebhookText, editingId, isCreating]);
 
   // Persist non-sensitive data locally and to Puter.js KV when online
   useEffect(() => {
@@ -280,7 +382,27 @@ export default function App() {
     void saveToStorage(PUTER_KEYS.presetPrompts, presetPrompts);
   }, [presetPrompts]);
 
-  // Hydrate saved actions, logs, messages, and presets from Puter.js KV when online
+  useEffect(() => {
+    if (!puterHydratedRef.current) {
+      try {
+        localStorage.setItem(PUTER_KEYS.macroTemplates, JSON.stringify(macroTemplates));
+      } catch {}
+      return;
+    }
+    void saveToStorage(PUTER_KEYS.macroTemplates, macroTemplates);
+  }, [macroTemplates]);
+
+  useEffect(() => {
+    if (!puterHydratedRef.current) {
+      try {
+        localStorage.setItem(PUTER_KEYS.macroDrafts, JSON.stringify(macroDrafts));
+      } catch {}
+      return;
+    }
+    void saveToStorage(PUTER_KEYS.macroDrafts, macroDrafts);
+  }, [macroDrafts]);
+
+  // Hydrate saved actions, logs, messages, presets, and macro writer items from Puter.js KV when online
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
@@ -291,19 +413,28 @@ export default function App() {
         remoteMessages,
         remoteDrafts,
         remotePrompts,
+        remoteMacroTemplates,
+        remoteMacroDrafts,
       ] = await Promise.all([
         loadFromPuterKV<AutomationAction[]>(PUTER_KEYS.actions),
         loadFromPuterKV<AuditLogEntry[]>(PUTER_KEYS.logs),
         loadFromPuterKV<ChatMessage[]>(PUTER_KEYS.messages),
         loadFromPuterKV<PresetDraftRecord[]>(PUTER_KEYS.presetDrafts),
         loadFromPuterKV<Record<string, string>>(PUTER_KEYS.presetPrompts),
+        loadFromPuterKV<ImportedMacroTemplate[]>(PUTER_KEYS.macroTemplates),
+        loadFromPuterKV<MacroDraft[]>(PUTER_KEYS.macroDrafts),
       ]);
       if (cancelled) return true;
       if (remoteActions && Array.isArray(remoteActions) && remoteActions.length > 0) {
         setActions(remoteActions);
       }
       if (remoteLogs && Array.isArray(remoteLogs)) {
-        setLogs(remoteLogs);
+        const incoming = incomingLogRef.current;
+        if (incoming && !remoteLogs.some((entry) => entry.id === incoming.id)) {
+          setLogs([incoming, ...remoteLogs].slice(0, 100));
+        } else {
+          setLogs(remoteLogs);
+        }
       }
       if (remoteMessages && Array.isArray(remoteMessages) && remoteMessages.length > 0) {
         setMessages(remoteMessages);
@@ -313,6 +444,12 @@ export default function App() {
       }
       if (remotePrompts && typeof remotePrompts === "object") {
         setPresetPrompts(remotePrompts);
+      }
+      if (remoteMacroTemplates && Array.isArray(remoteMacroTemplates)) {
+        setMacroTemplates(remoteMacroTemplates);
+      }
+      if (remoteMacroDrafts && Array.isArray(remoteMacroDrafts)) {
+        setMacroDrafts(remoteMacroDrafts);
       }
       puterHydratedRef.current = true;
       setPuterSynced(true);
@@ -366,7 +503,40 @@ export default function App() {
       setSystemAlert(null);
     };
 
+    const isSpeechActive = () =>
+      isSpeakingRef.current ||
+      (typeof window !== "undefined" && Boolean(window.speechSynthesis?.speaking));
+
+    const canRestartMic = () =>
+      isHandsFreeRef.current &&
+      !pausedForDictationRef.current &&
+      !isSpeechActive() &&
+      !isStartedRef.current;
+
+    const clearAwaitingCommand = () => {
+      awaitingCommandRef.current = false;
+      setAwaitingCommand(false);
+      if (awaitingTimerRef.current !== null) {
+        window.clearTimeout(awaitingTimerRef.current);
+        awaitingTimerRef.current = null;
+      }
+    };
+
+    const armAwaitingCommand = () => {
+      clearAwaitingCommand();
+      awaitingCommandRef.current = true;
+      setAwaitingCommand(true);
+      awaitingTimerRef.current = window.setTimeout(() => {
+        awaitingCommandRef.current = false;
+        setAwaitingCommand(false);
+        awaitingTimerRef.current = null;
+      }, 15000);
+    };
+
     recognition.onresult = (event: any) => {
+      // Ignore transcripts if speech synthesis is currently active
+      if (isSpeechActive()) return;
+
       let interimOrFinal = "";
       for (let i = 0; i < event.results.length; i++) {
         interimOrFinal += event.results[i][0].transcript;
@@ -376,15 +546,46 @@ export default function App() {
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
         if (result.isFinal) {
-          const transcript = result[0].transcript.toLowerCase();
+          const rawTranscript = result[0].transcript.trim();
+          const transcript = rawTranscript.toLowerCase();
+          if (!rawTranscript) continue;
+
           const wakePhrases = ["nexus core", "hey nexus", "okay nexus"];
           const foundPhrase = wakePhrases.find((p) => transcript.includes(p));
 
           if (foundPhrase) {
-            const parts = transcript.split(foundPhrase);
-            const command = parts[parts.length - 1]?.trim();
+            const idx = transcript.lastIndexOf(foundPhrase);
+            const command = rawTranscript
+              .slice(idx + foundPhrase.length)
+              .replace(/^[\s,:\-–—.!?]+/, "")
+              .trim();
             if (command) {
+              clearAwaitingCommand();
               handleVoiceCommandRef.current(command);
+            } else {
+              // User said only "Hey Nexus" — treat the next sentence as the command
+              armAwaitingCommand();
+            }
+            continue;
+          }
+
+          if (awaitingCommandRef.current) {
+            clearAwaitingCommand();
+            handleVoiceCommandRef.current(rawTranscript);
+            continue;
+          }
+
+          // Allow direct confirmation/cancellation when a Draft action awaits voice approval
+          if (pendingApprovalRef.current && activeTabRef.current !== "presets") {
+            const cleaned = transcript.replace(/[.,!?]+/g, " ").replace(/\s+/g, " ").trim();
+            if (
+              cleaned === "yes approve" ||
+              cleaned === "cancel" ||
+              cleaned === "cancel approval" ||
+              cleaned === "no" ||
+              cleaned === "never mind"
+            ) {
+              handleVoiceCommandRef.current(cleaned);
             }
           }
         }
@@ -408,18 +609,15 @@ export default function App() {
     recognition.onend = () => {
       isStartedRef.current = false;
       setIsListening(false);
-      if (
-        isHandsFreeRef.current &&
-        !pausedForDictationRef.current &&
-        retryCountRef.current < 5
-      ) {
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+      if (canRestartMic() && retryCountRef.current < 5) {
         const backoff = Math.min(800 * Math.pow(1.5, retryCountRef.current), 6000);
-        window.setTimeout(() => {
-          if (
-            isHandsFreeRef.current &&
-            !pausedForDictationRef.current &&
-            !isStartedRef.current
-          ) {
+        restartTimerRef.current = window.setTimeout(() => {
+          restartTimerRef.current = null;
+          if (canRestartMic()) {
             try {
               recognition.start();
             } catch {
@@ -431,6 +629,14 @@ export default function App() {
     };
 
     return () => {
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+      if (awaitingTimerRef.current !== null) {
+        window.clearTimeout(awaitingTimerRef.current);
+        awaitingTimerRef.current = null;
+      }
       try {
         recognition.stop();
       } catch {
@@ -442,6 +648,10 @@ export default function App() {
   const pauseWakeListening = (): boolean => {
     const wasActive = isHandsFreeRef.current || isStartedRef.current;
     pausedForDictationRef.current = true;
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
     if (isStartedRef.current && recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -453,7 +663,33 @@ export default function App() {
 
   const resumeWakeListening = () => {
     pausedForDictationRef.current = false;
-    if (isHandsFreeRef.current && !isStartedRef.current && recognitionRef.current) {
+    const isSpeechActive =
+      isSpeakingRef.current ||
+      (typeof window !== "undefined" && Boolean(window.speechSynthesis?.speaking));
+    if (
+      isHandsFreeRef.current &&
+      !isSpeechActive &&
+      !isStartedRef.current &&
+      recognitionRef.current
+    ) {
+      try {
+        recognitionRef.current.start();
+      } catch {}
+    }
+  };
+
+  const stopSpeaking = () => {
+    speechTokenRef.current += 1;
+    isSpeakingRef.current = false;
+    if (typeof window !== "undefined" && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
+    if (
+      isHandsFreeRef.current &&
+      !pausedForDictationRef.current &&
+      !isStartedRef.current &&
+      recognitionRef.current
+    ) {
       try {
         recognitionRef.current.start();
       } catch {}
@@ -462,6 +698,16 @@ export default function App() {
 
   const speak = (text: string) => {
     if (typeof window === "undefined" || !window.speechSynthesis) return;
+
+    const myToken = speechTokenRef.current + 1;
+    speechTokenRef.current = myToken;
+    isSpeakingRef.current = true;
+
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+
     window.speechSynthesis.cancel();
     if (isStartedRef.current && recognitionRef.current) {
       try {
@@ -469,35 +715,35 @@ export default function App() {
       } catch {}
     }
 
+    const finishSpeaking = () => {
+      if (speechTokenRef.current !== myToken) return;
+      isSpeakingRef.current = false;
+      window.setTimeout(() => {
+        if (
+          speechTokenRef.current !== myToken ||
+          isSpeakingRef.current ||
+          window.speechSynthesis?.speaking
+        ) {
+          return;
+        }
+        if (
+          isHandsFreeRef.current &&
+          !pausedForDictationRef.current &&
+          !isStartedRef.current &&
+          recognitionRef.current
+        ) {
+          try {
+            recognitionRef.current.start();
+          } catch {}
+        }
+      }, 200);
+    };
+
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.pitch = 1.05;
     utterance.rate = 0.92;
-
-    utterance.onend = () => {
-      if (
-        isHandsFreeRef.current &&
-        !pausedForDictationRef.current &&
-        !isStartedRef.current &&
-        recognitionRef.current
-      ) {
-        try {
-          recognitionRef.current.start();
-        } catch {}
-      }
-    };
-
-    utterance.onerror = () => {
-      if (
-        isHandsFreeRef.current &&
-        !pausedForDictationRef.current &&
-        !isStartedRef.current &&
-        recognitionRef.current
-      ) {
-        try {
-          recognitionRef.current.start();
-        } catch {}
-      }
-    };
+    utterance.onend = finishSpeaking;
+    utterance.onerror = finishSpeaking;
 
     window.speechSynthesis.speak(utterance);
   };
@@ -512,9 +758,142 @@ export default function App() {
     setLogs((prev) => [newLog, ...prev].slice(0, 100));
   };
 
+  // Read incoming MacroDroid status callbacks strictly on load (never run, approve, edit, or create actions)
+  useEffect(() => {
+    if (handledIncomingRef.current || typeof window === "undefined") return;
+    handledIncomingRef.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasIncomingParams = params.has("event") || params.has("name");
+    if (!hasIncomingParams) return;
+
+    const rawEvent = params.get("event");
+    const rawName = params.get("name") || "";
+
+    // Always remove event and name from the address bar immediately
+    params.delete("event");
+    params.delete("name");
+    const nextSearch = params.toString();
+    const cleanedUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, document.title, cleanedUrl);
+
+    // Accept strictly event=done or event=failed — ignore everything else
+    if (rawEvent !== "done" && rawEvent !== "failed") return;
+
+    const safeName =
+      rawName.replace(/[\r\n\t]+/g, " ").trim().slice(0, 120) ||
+      "MacroDroid action";
+    const message =
+      rawEvent === "done"
+        ? `MacroDroid reported "${safeName}" is done.`
+        : `MacroDroid reported "${safeName}" failed.`;
+
+    const entry: AuditLogEntry = {
+      id: `incoming-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      actionName: safeName,
+      status: rawEvent === "done" ? "Incoming: Done" : "Incoming: Failed",
+      time: new Date().toLocaleString(),
+    };
+    incomingLogRef.current = entry;
+    setLogs((prev) => [entry, ...prev].slice(0, 100));
+    setIncomingEvent({ event: rawEvent, name: safeName, message });
+    window.setTimeout(() => speak(message), 150);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const triggerMacroDroidWebhook = async (
+    label: string,
+    triggerId: string,
+    options?: { baseUrlOverride?: string; silent?: boolean; textParam?: string }
+  ): Promise<{ tone: "info" | "success" | "error"; text: string }> => {
+    if (!navigator.onLine) {
+      const text = `Cannot send "${label}" while offline. It was not queued and will not run later automatically. Please try again when you're back online.`;
+      logRun(label, "Blocked (Offline — not queued)");
+      if (!options?.silent) {
+        setActionFeedback({ tone: "error", text });
+        speak(text);
+      }
+      return { tone: "error", text };
+    }
+
+    const base = (options?.baseUrlOverride ?? webhookBaseUrlRef.current).trim();
+    if (!base || !isValidWebhookBaseUrl(base)) {
+      const text = `Add your MacroDroid webhook base address in Settings before running "${label}".`;
+      logRun(label, "Blocked (No webhook address set)");
+      if (!options?.silent) {
+        setActionFeedback({ tone: "error", text });
+        setActiveTab("settings");
+        speak(text);
+      }
+      return { tone: "error", text };
+    }
+
+    const cleanBase = base.replace(/\/+$/, "");
+    const cleanId = triggerId.trim().replace(/^\/+/, "");
+    if (!cleanId) {
+      const text = `"${label}" is missing a webhook trigger name.`;
+      logRun(label, "Failed (Missing trigger name)");
+      if (!options?.silent) {
+        setActionFeedback({ tone: "error", text });
+        speak(text);
+      }
+      return { tone: "error", text };
+    }
+
+    if (!options?.silent) {
+      setActionFeedback({ tone: "info", text: `Sending "${label}" to MacroDroid...` });
+    }
+    try {
+      const textVal = (options?.textParam ?? "").trim();
+      const querySuffix = textVal ? `?text=${encodeURIComponent(textVal)}` : "";
+      const response = await fetch(
+        `${cleanBase}/${encodeURIComponent(cleanId)}${querySuffix}`,
+        {
+          method: "GET",
+          mode: "no-cors",
+        }
+      );
+      // MacroDroid webhooks often omit CORS headers, returning an opaque response
+      // when triggered from a static browser app. Report honestly rather than claiming confirmation.
+      if (response.type === "opaque") {
+        const text = `Sent "${label}" to your MacroDroid webhook. Because browsers hide cross-site responses, check MacroDroid to confirm it ran.`;
+        logRun(label, "Request sent (unconfirmed)");
+        if (!options?.silent) {
+          setActionFeedback({ tone: "info", text });
+          speak(`Request sent for ${label}. Please check MacroDroid to confirm.`);
+        }
+        return { tone: "info", text };
+      } else if (response.ok) {
+        const text = `MacroDroid confirmed "${label}".`;
+        logRun(label, "Ran successfully");
+        if (!options?.silent) {
+          setActionFeedback({ tone: "success", text });
+          speak(text);
+        }
+        return { tone: "success", text };
+      } else {
+        const text = `MacroDroid returned an error (HTTP ${response.status}) for "${label}".`;
+        logRun(label, `Failed (HTTP ${response.status})`);
+        if (!options?.silent) {
+          setActionFeedback({ tone: "error", text });
+          speak(text);
+        }
+        return { tone: "error", text };
+      }
+    } catch {
+      const text = `Couldn't reach your MacroDroid webhook for "${label}". Check your internet connection and webhook address. Nothing was queued for later.`;
+      logRun(label, "Failed (Network error — not queued)");
+      if (!options?.silent) {
+        setActionFeedback({ tone: "error", text });
+        speak(text);
+      }
+      return { tone: "error", text };
+    }
+  };
+
   const executeAction = async (action: AutomationAction) => {
     if (action.status !== "Approved") {
-      const msg = `"${action.name}" is still a Draft. Review and tap Approve before running it.`;
+      const msg = `"${action.name}" is still a Draft. Review and approve it before running.`;
       setActionFeedback({ tone: "warning", text: msg });
       speak(msg);
       logRun(action.name, "Denied (Draft)");
@@ -523,64 +902,28 @@ export default function App() {
 
     // Strict offline checks — NEVER queue actions to run later automatically
     if (action.type === "macrodroid_webhook") {
-      if (!navigator.onLine) {
-        const msg = `Cannot run "${action.name}" while offline. It was not queued and will not run later automatically. Please run it again when you're back online.`;
-        setActionFeedback({ tone: "error", text: msg });
-        speak(msg);
-        logRun(action.name, "Blocked (Offline — not queued)");
-        return;
-      }
+      await triggerMacroDroidWebhook(action.name, action.target, {
+        textParam: action.webhookText,
+      });
+      return;
+    }
 
-      const base = webhookBaseUrlRef.current.trim();
-      if (!base || !isValidWebhookBaseUrl(base)) {
-        const msg = `Add your MacroDroid webhook base address in Settings before running "${action.name}".`;
-        setActionFeedback({ tone: "error", text: msg });
-        setActiveTab("settings");
-        speak(msg);
-        logRun(action.name, "Blocked (No webhook address set)");
-        return;
-      }
-
-      const cleanBase = base.replace(/\/+$/, "");
-      const cleanId = action.target.trim().replace(/^\/+/, "");
-      if (!cleanId) {
-        const msg = `"${action.name}" is missing a webhook trigger name.`;
-        setActionFeedback({ tone: "error", text: msg });
-        speak(msg);
-        logRun(action.name, "Failed (Missing trigger name)");
-        return;
-      }
-
-      setActionFeedback({ tone: "info", text: `Sending "${action.name}" to MacroDroid...` });
-      try {
-        const response = await fetch(`${cleanBase}/${encodeURIComponent(cleanId)}`, {
-          method: "GET",
-          mode: "no-cors",
+    if (action.type === "open_app") {
+      // Static web apps/PWAs cannot reliably launch Android apps via intent:// URLs
+      // (malformed hosts, missing launcher extras, and popup/gesture blocks fail on voice).
+      // Route Open App actions through the user's MacroDroid webhook instead.
+      const target = action.target.trim();
+      if (!target) {
+        setActionFeedback({
+          tone: "error",
+          text: `"${action.name}" is missing a MacroDroid webhook trigger name.`,
         });
-        // Note: MacroDroid webhooks often omit CORS headers, returning an opaque response
-        // when triggered from a static browser app. Report honestly rather than claiming confirmation.
-        if (response.type === "opaque") {
-          const msg = `Sent "${action.name}" to your MacroDroid webhook. Because browsers hide cross-site responses, please check MacroDroid to confirm it ran.`;
-          setActionFeedback({ tone: "info", text: msg });
-          speak(`Request sent for ${action.name}. Please check MacroDroid to confirm.`);
-          logRun(action.name, "Request sent (unconfirmed)");
-        } else if (response.ok) {
-          const msg = `MacroDroid confirmed "${action.name}".`;
-          setActionFeedback({ tone: "success", text: msg });
-          speak(msg);
-          logRun(action.name, "Ran successfully");
-        } else {
-          const msg = `MacroDroid returned an error (HTTP ${response.status}) for "${action.name}".`;
-          setActionFeedback({ tone: "error", text: msg });
-          speak(msg);
-          logRun(action.name, `Failed (HTTP ${response.status})`);
-        }
-      } catch {
-        const msg = `Couldn't reach your MacroDroid webhook for "${action.name}". Check your internet connection and webhook address. Nothing was queued for later.`;
-        setActionFeedback({ tone: "error", text: msg });
-        speak(msg);
-        logRun(action.name, "Failed (Network error — not queued)");
+        logRun(action.name, "Failed (Empty target)");
+        return;
       }
+      await triggerMacroDroidWebhook(`${action.name} (via MacroDroid)`, target, {
+        textParam: action.webhookText,
+      });
       return;
     }
 
@@ -618,21 +961,6 @@ export default function App() {
       return;
     }
 
-    if (action.type === "open_app") {
-      const target = action.target.trim();
-      if (!target) {
-        setActionFeedback({ tone: "error", text: `"${action.name}" has no app identifier.` });
-        logRun(action.name, "Failed (Empty target)");
-        return;
-      }
-      window.open(`intent://${target}#Intent;end`, "_blank", "noopener,noreferrer");
-      const msg = `Asked Android to open "${action.name}".`;
-      setActionFeedback({ tone: "info", text: msg });
-      speak(msg);
-      logRun(action.name, "Launch requested");
-      return;
-    }
-
     if (action.type === "set_reminder") {
       setActiveReminder(action.target);
       const msg = `Reminder shown: ${action.target}`;
@@ -642,7 +970,153 @@ export default function App() {
     }
   };
 
-  const handleSendMessage = async (text: string = input) => {
+  const handleDraftActionWithAI = async (
+    descriptionOverride?: string,
+    providerOverride?: AIProviderConfig
+  ) => {
+    const description = (descriptionOverride ?? aiActionPrompt).trim();
+    if (!description) {
+      setAiDraftNotice({
+        tone: "info",
+        text: "Describe the action you want first (for example: Remind me to stretch).",
+      });
+      return;
+    }
+
+    if (!navigator.onLine) {
+      const msg =
+        "You're offline right now, so I can't ask AI to fill in a Draft. Nothing was queued for later.";
+      setAiDraftNotice({ tone: "error", text: msg, altProviderConfig: null });
+      speak(msg);
+      return;
+    }
+
+    const providerToUse = providerOverride || aiConfigRef.current;
+
+    setIsCreating(true);
+    setEditingId(null);
+    setAiDraftNotice(null);
+    setIsDraftingAction(true);
+
+    const draftSystemPrompt = `You turn a user's plain-language description into ONE automation Draft action.
+Respond with ONLY a valid JSON object (no markdown, no explanation) with keys:
+- "name": short clear title (2-5 words)
+- "type": one of "open_link", "set_reminder", "speak_text", "macrodroid_webhook", "open_app"
+- "target": string value matching the type:
+  - for "open_link": full https:// URL
+  - for "set_reminder": reminder text
+  - for "speak_text": sentence to speak aloud
+  - for "macrodroid_webhook" or "open_app": short lowercase snake_case MacroDroid webhook trigger name (like open_youtube or lights_on) because web apps launch Android apps via MacroDroid webhooks.`;
+
+    const { text, error } = await callAIModel(
+      [{ role: "user", text: `Create a Draft action for: ${description}` }],
+      draftSystemPrompt,
+      providerToUse
+    );
+
+    setIsDraftingAction(false);
+
+    if (error || !text) {
+      const errMsg = error || "AI returned an empty draft. Please try again.";
+      const alt = getAlternateConfiguredProvider(providerToUse);
+      setAiDraftNotice({
+        tone: "error",
+        text: errMsg,
+        altProviderConfig: alt,
+        pendingDescription: description,
+      });
+      speak(
+        alt
+          ? `${getProviderLabel(providerToUse.provider)} failed. Would you like to switch to ${getProviderLabel(alt.provider)} and send this draft request there? Nothing has been sent yet.`
+          : errMsg
+      );
+      return;
+    }
+
+    try {
+      const cleaned = text
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned) as {
+        name?: unknown;
+        type?: unknown;
+        target?: unknown;
+      };
+
+      const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+      const rawType = typeof parsed.type === "string" ? parsed.type.trim() : "";
+      const target = typeof parsed.target === "string" ? parsed.target.trim() : "";
+
+      if (
+        !name ||
+        !target ||
+        !ALLOWED_ACTION_TYPES.includes(rawType as ActionType)
+      ) {
+        throw new Error("Incomplete draft fields");
+      }
+
+      const validType = rawType as ActionType;
+      if (validType === "open_link") {
+        const u = new URL(target);
+        if (u.protocol !== "https:" && u.protocol !== "http:") {
+          throw new Error("Invalid URL protocol");
+        }
+      }
+
+      setFormName(name);
+      setFormType(validType);
+      setFormTarget(target);
+      setAiDraftNotice({
+        tone: "success",
+        text: `Draft filled: "${name}" (${ACTION_TYPE_LABELS[validType]} → ${target}). Review it below, tap Save as Draft, then approve when ready.`,
+      });
+      speak(
+        `I filled in a Draft named ${name}, type ${ACTION_TYPE_LABELS[validType]}, target ${target}. Review it and say save draft, or tap Save as Draft.`
+      );
+    } catch {
+      setAiDraftNotice({
+        tone: "error",
+        text: "I couldn't turn that reply into a valid action draft. Try rephrasing, or fill in the fields below.",
+      });
+      speak("I couldn't turn that into a valid draft. Please try rephrasing.");
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    const trigger = testTriggerNameRef.current.trim() || "nexus_test";
+    setIsTestingWebhook(true);
+    setTestNotice({ tone: "info", text: `Sending test trigger "${trigger}"...` });
+    const result = await triggerMacroDroidWebhook(
+      `MacroDroid Setup Test (${trigger})`,
+      trigger,
+      {
+        baseUrlOverride: webhookInputRef.current.trim() || webhookBaseUrlRef.current,
+        silent: true,
+      }
+    );
+    setIsTestingWebhook(false);
+    setTestNotice(result);
+    speak(
+      result.tone === "error"
+        ? result.text
+        : `Test request sent for ${trigger}. Check MacroDroid to confirm it ran.`
+    );
+  };
+
+  const startMacroDroidGuide = (stepIndex = 0) => {
+    const clamped = Math.max(0, Math.min(MACRODROID_SETUP_STEPS.length - 1, stepIndex));
+    setActiveTab("settings");
+    setMacroGuideStep(clamped);
+    speak(MACRODROID_SETUP_STEPS[clamped]);
+  };
+
+  const handleSendMessage = async (
+    text: string = input,
+    providerOverride?: AIProviderConfig
+  ) => {
     const trimmed = text.trim();
     if (!trimmed) return;
 
@@ -661,6 +1135,8 @@ export default function App() {
       return;
     }
 
+    const providerToUse = providerOverride || aiConfigRef.current;
+
     setIsProcessing(true);
 
     const toneInstruction = flirtingRef.current
@@ -674,22 +1150,28 @@ Actions currently saved on the user's device: ${JSON.stringify(
       actionsRef.current.map(({ name, type, status }) => ({ name, type, status }))
     )}`;
 
-    const { text: responseText, error, canSwitchToPuter } = await callAIModel(
+    const { text: responseText, error } = await callAIModel(
       newMessages,
       systemPrompt,
-      aiConfigRef.current
+      providerToUse
     );
 
     if (error) {
+      const alt = getAlternateConfiguredProvider(providerToUse);
       setMessages([
         ...newMessages,
         {
           role: "nexus",
           text: error,
-          canSwitchToPuter,
+          altProviderConfig: alt || undefined,
+          retryUserText: trimmed,
         },
       ]);
-      speak(error);
+      speak(
+        alt
+          ? `${getProviderLabel(providerToUse.provider)} failed. Would you like to switch to ${getProviderLabel(alt.provider)} and send your message there? Nothing has been sent yet.`
+          : error
+      );
       setIsProcessing(false);
       return;
     }
@@ -701,13 +1183,27 @@ Actions currently saved on the user's device: ${JSON.stringify(
   };
 
   const handleVoiceCommand = (cmd: string) => {
-    const lower = cmd.toLowerCase().trim().replace(/[.!?]+$/g, "").trim();
+    const trimmed = cmd.trim();
+    const lower = trimmed.toLowerCase().replace(/[.!?]+$/g, "").trim();
+    const normalizedConfirm = lower.replace(/[,]+/g, " ").replace(/\s+/g, " ").trim();
+
     if (lower.includes("stop talking") || lower.includes("be quiet")) {
-      window.speechSynthesis?.cancel();
+      stopSpeaking();
       return;
     }
     if (lower.includes("stop listening") || lower.includes("go offline")) {
+      isHandsFreeRef.current = false;
       setIsHandsFree(false);
+      awaitingCommandRef.current = false;
+      setAwaitingCommand(false);
+      if (awaitingTimerRef.current !== null) {
+        window.clearTimeout(awaitingTimerRef.current);
+        awaitingTimerRef.current = null;
+      }
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
       try {
         recognitionRef.current?.stop();
       } catch {}
@@ -715,6 +1211,40 @@ Actions currently saved on the user's device: ${JSON.stringify(
       speak("Microphone paused.");
       return;
     }
+
+    // Two-step voice approval confirmation for Draft actions
+    if (pendingApprovalRef.current && activeTabRef.current !== "presets") {
+      if (normalizedConfirm === "yes approve") {
+        const pending = pendingApprovalRef.current;
+        const latest = actionsRef.current.find((a) => a.id === pending.id);
+        setPendingApproval(null);
+        if (
+          !latest ||
+          latest.type !== pending.type ||
+          latest.target !== pending.target ||
+          (latest.webhookText || "") !== (pending.webhookText || "")
+        ) {
+          const msg = "That action changed or was removed, so approval was cancelled.";
+          setActionFeedback({ tone: "warning", text: msg });
+          speak(msg);
+          return;
+        }
+        approveAction(latest.id);
+        return;
+      }
+      if (
+        normalizedConfirm === "cancel" ||
+        normalizedConfirm === "cancel approval" ||
+        normalizedConfirm === "no" ||
+        normalizedConfirm === "never mind"
+      ) {
+        setPendingApproval(null);
+        setActionFeedback({ tone: "info", text: "Voice approval cancelled." });
+        speak("Approval cancelled.");
+        return;
+      }
+    }
+
     // Voice scrolling anywhere in the app
     if (lower === "scroll down") {
       window.scrollBy({ top: 420, behavior: "smooth" });
@@ -732,6 +1262,43 @@ Actions currently saved on the user's device: ${JSON.stringify(
       window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
       return;
     }
+
+    // Voice-guided MacroDroid setup & test commands
+    if (
+      lower.includes("macrodroid setup") ||
+      lower === "setup macrodroid" ||
+      lower === "start setup guide"
+    ) {
+      startMacroDroidGuide(0);
+      return;
+    }
+    if (macroGuideStepRef.current !== null) {
+      if (lower === "next step" || lower === "next") {
+        const next = macroGuideStepRef.current + 1;
+        if (next < MACRODROID_SETUP_STEPS.length) {
+          startMacroDroidGuide(next);
+        } else {
+          setMacroGuideStep(null);
+          speak("Setup guide finished. Tap or say test webhook whenever you're ready.");
+        }
+        return;
+      }
+      if (lower === "repeat step" || lower === "repeat") {
+        speak(MACRODROID_SETUP_STEPS[macroGuideStepRef.current]);
+        return;
+      }
+      if (lower === "stop guide" || lower === "close guide") {
+        setMacroGuideStep(null);
+        speak("Closed MacroDroid setup guide.");
+        return;
+      }
+    }
+    if (lower === "test webhook" || lower === "test macrodroid") {
+      setActiveTab("settings");
+      void handleTestWebhook();
+      return;
+    }
+
     if (
       lower.includes("presets tab") ||
       lower.includes("open presets") ||
@@ -759,6 +1326,15 @@ Actions currently saved on the user's device: ${JSON.stringify(
       speak("Opened logs.");
       return;
     }
+    if (
+      lower.includes("macro writer") ||
+      lower.includes("open writer") ||
+      lower.includes("writer tab")
+    ) {
+      setActiveTab("writer");
+      speak("Opened Macro Writer.");
+      return;
+    }
     if (lower.includes("settings tab") || lower.includes("open settings") || lower.includes("show settings")) {
       setActiveTab("settings");
       speak("Opened settings.");
@@ -769,6 +1345,18 @@ Actions currently saved on the user's device: ${JSON.stringify(
     if (activeTabRef.current === "presets") {
       const handled = presetLibraryRef.current?.handleVoiceCommand(cmd);
       if (handled) return;
+    }
+
+    // Route active Macro Writer commands directly when on the Writer tab
+    if (activeTabRef.current === "writer") {
+      const handled = macroWriterRef.current?.handleVoiceCommand(cmd);
+      if (handled) return;
+    }
+
+    if (/^(?:create|write|generate|draft)\s+macro\b/i.test(trimmed)) {
+      setActiveTab("writer");
+      macroWriterRef.current?.handleVoiceCommand(cmd);
+      return;
     }
 
     // Allow jumping straight into a preset or category from any tab by voice
@@ -799,6 +1387,59 @@ Actions currently saved on the user's device: ${JSON.stringify(
       return;
     }
 
+    // Voice Draft creation using AI
+    const createDraftMatch = trimmed.match(
+      /^(?:create|draft|make|new)\s+(?:an?\s+)?action\s+(?:to\s+|for\s+)?(.+)$/i
+    );
+    if (createDraftMatch) {
+      setActiveTab("actions");
+      setAiActionPrompt(createDraftMatch[1].trim());
+      void handleDraftActionWithAI(createDraftMatch[1].trim());
+      return;
+    }
+
+    if (
+      activeTabRef.current === "actions" &&
+      (formRef.current.isCreating || formRef.current.editingId) &&
+      (lower === "save draft" || lower === "save action")
+    ) {
+      saveFormAction();
+      return;
+    }
+
+    // Two-step voice approval request for Draft actions: "approve [name]"
+    if (lower.startsWith("approve ")) {
+      const targetName = lower.replace(/^approve\s+/, "").trim();
+      const match =
+        actionsRef.current.find(
+          (a) =>
+            a.status === "Draft" &&
+            a.name.toLowerCase().includes(targetName)
+        ) ||
+        actionsRef.current.find((a) =>
+          a.name.toLowerCase().includes(targetName)
+        );
+      setActiveTab("actions");
+      if (!match) {
+        const msg = `I couldn't find an action named "${targetName}".`;
+        setActionFeedback({ tone: "warning", text: msg });
+        speak(msg);
+        return;
+      }
+      if (match.status === "Approved") {
+        const msg = `"${match.name}" is already approved.`;
+        setActionFeedback({ tone: "info", text: msg });
+        speak(msg);
+        return;
+      }
+      setPendingApproval(match);
+      const textReadback = match.webhookText ? ` Text: ${match.webhookText}.` : "";
+      const readback = `Ready to approve ${match.name}. Type: ${ACTION_TYPE_LABELS[match.type]}. Target: ${match.target}.${textReadback} Say yes, approve to confirm, or say cancel.`;
+      setActionFeedback({ tone: "warning", text: readback });
+      speak(readback);
+      return;
+    }
+
     if (lower.startsWith("run ")) {
       const targetName = lower.replace(/^run\s+/, "").trim();
       const match = actionsRef.current.find((a) =>
@@ -820,7 +1461,14 @@ Actions currently saved on the user's device: ${JSON.stringify(
   });
 
   const saveFormAction = () => {
-    if (!formName.trim() || !formTarget.trim()) {
+    const {
+      formName: nameVal,
+      formType: typeVal,
+      formTarget: targetVal,
+      formWebhookText: webhookTextVal,
+      editingId: editId,
+    } = formRef.current;
+    if (!nameVal.trim() || !targetVal.trim()) {
       setActionFeedback({
         tone: "warning",
         text: "Please enter both an action name and a target value.",
@@ -828,52 +1476,68 @@ Actions currently saved on the user's device: ${JSON.stringify(
       return;
     }
 
-    if (editingId) {
+    const supportsText =
+      typeVal === "macrodroid_webhook" || typeVal === "open_app";
+    const normalizedText =
+      supportsText && webhookTextVal.trim() ? webhookTextVal.trim() : undefined;
+
+    if (editId) {
       setActions((prev) =>
         prev.map((a) =>
-          a.id === editingId
+          a.id === editId
             ? {
                 ...a,
-                name: formName.trim(),
-                type: formType,
-                target: formTarget.trim(),
+                name: nameVal.trim(),
+                type: typeVal,
+                target: targetVal.trim(),
+                webhookText: normalizedText,
                 status: "Draft",
               }
             : a
         )
       );
+      if (pendingApprovalRef.current?.id === editId) {
+        setPendingApproval(null);
+      }
       setEditingId(null);
       setActionFeedback({
         tone: "info",
-        text: `"${formName.trim()}" updated and returned to Draft until you approve it again.`,
+        text: `"${nameVal.trim()}" updated and returned to Draft until you approve it again.`,
       });
       speak("Action updated. Status reset to Draft.");
     } else {
       const newAct: AutomationAction = {
         id: Date.now().toString(),
-        name: formName.trim(),
-        type: formType,
-        target: formTarget.trim(),
+        name: nameVal.trim(),
+        type: typeVal,
+        target: targetVal.trim(),
+        webhookText: normalizedText,
         status: "Draft",
       };
       setActions((prev) => [...prev, newAct]);
       setActionFeedback({
         tone: "info",
-        text: `"${newAct.name}" saved as Draft. Tap Approve when you're ready to allow it to run.`,
+        text: `"${newAct.name}" saved as Draft. Say "approve ${newAct.name}" or tap Approve when you're ready to allow it to run.`,
       });
-      speak("New action created as Draft.");
+      speak(`New action ${newAct.name} created as Draft.`);
     }
 
     setIsCreating(false);
     setFormName("");
     setFormTarget("");
+    setFormWebhookText("");
+    setAiActionPrompt("");
+    setAiDraftNotice(null);
   };
 
   const approveAction = (id: string) => {
-    const target = actions.find((a) => a.id === id);
+    const target = actionsRef.current.find((a) => a.id === id);
     setActions((prev) =>
       prev.map((a) => (a.id === id ? { ...a, status: "Approved" } : a))
     );
+    if (pendingApprovalRef.current?.id === id) {
+      setPendingApproval(null);
+    }
     if (target) {
       setActionFeedback({
         tone: "success",
@@ -884,11 +1548,14 @@ Actions currently saved on the user's device: ${JSON.stringify(
   };
 
   const deleteAction = (id: string) => {
-    const target = actions.find((a) => a.id === id);
+    const target = actionsRef.current.find((a) => a.id === id);
     setActions((prev) => prev.filter((a) => a.id !== id));
     if (editingId === id) {
       setEditingId(null);
       setIsCreating(false);
+    }
+    if (pendingApprovalRef.current?.id === id) {
+      setPendingApproval(null);
     }
     if (target) {
       setActionFeedback({ tone: "info", text: `Removed "${target.name}".` });
@@ -932,16 +1599,23 @@ Actions currently saved on the user's device: ${JSON.stringify(
     speak("MacroDroid webhook address deleted.");
   };
 
-  const switchBackToPuter = () => {
-    setAiConfig({ provider: "puter" });
+  const switchProvider = (nextConfig: AIProviderConfig) => {
+    setAiConfig(nextConfig);
+    aiConfigRef.current = nextConfig;
+    const label = getProviderLabel(nextConfig.provider);
     setMessages((prev) => [
       ...prev,
       {
         role: "nexus",
-        text: "Switched back to Puter.js (default AI). What would you like to ask?",
+        text: `Switched AI provider to ${label}.`,
       },
     ]);
-    speak("Switched back to Puter.js.");
+    speak(`Switched to ${label}.`);
+  };
+
+  const switchBackToPuter = () => {
+    const nextConfig = buildSwitchedToPuterConfig(aiConfigRef.current);
+    switchProvider(nextConfig);
   };
 
   const toggleListening = () => {
@@ -949,8 +1623,19 @@ Actions currently saved on the user's device: ${JSON.stringify(
       setSystemAlert("Voice recognition is not supported in this browser.");
       return;
     }
-    if (isListening || isStartedRef.current) {
+    if (isListening || isStartedRef.current || isHandsFreeRef.current) {
+      isHandsFreeRef.current = false;
       setIsHandsFree(false);
+      awaitingCommandRef.current = false;
+      setAwaitingCommand(false);
+      if (awaitingTimerRef.current !== null) {
+        window.clearTimeout(awaitingTimerRef.current);
+        awaitingTimerRef.current = null;
+      }
+      if (restartTimerRef.current !== null) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
       try {
         recognitionRef.current.stop();
       } catch {}
@@ -958,8 +1643,12 @@ Actions currently saved on the user's device: ${JSON.stringify(
       speak("Microphone paused.");
     } else {
       retryCountRef.current = 0;
+      isHandsFreeRef.current = true;
       setIsHandsFree(true);
       setSystemAlert(null);
+      if (isSpeakingRef.current || window.speechSynthesis?.speaking) {
+        return;
+      }
       try {
         recognitionRef.current.start();
       } catch {
@@ -1010,14 +1699,46 @@ Actions currently saved on the user's device: ${JSON.stringify(
         {/* Offline Banner */}
         <OfflineIndicator />
 
-        {/* Live Voice Transcript (visible on every tab while listening) */}
-        {isListening && liveTranscript && (
+        {/* Incoming MacroDroid Status Banner (event=done or event=failed only) */}
+        {incomingEvent && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`mb-4 flex items-start justify-between gap-3 rounded-2xl border px-5 py-4 ${
+              incomingEvent.event === "done"
+                ? "bg-emerald-950/85 border-emerald-400/60 text-emerald-50"
+                : "bg-rose-950/85 border-rose-400/60 text-rose-100"
+            }`}
+          >
+            <div className="space-y-0.5">
+              <p className="text-base font-bold">
+                {incomingEvent.event === "done"
+                  ? "MacroDroid Reported Done"
+                  : "MacroDroid Reported Failed"}
+              </p>
+              <p className="text-base leading-snug">{incomingEvent.message}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIncomingEvent(null)}
+              aria-label="Dismiss MacroDroid status"
+              className="p-2 rounded-xl hover:bg-white/10 shrink-0 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        )}
+
+        {/* Live Voice Transcript / Follow-up Command Cue */}
+        {isListening && (awaitingCommand || liveTranscript) && (
           <div
             role="status"
             aria-live="polite"
             className="mb-4 rounded-2xl bg-black/50 border border-[#ff4e00]/40 px-5 py-3 text-base text-[#ff9366] font-semibold italic"
           >
-            Heard: “{liveTranscript}”
+            {awaitingCommand
+              ? "Listening for your command — speak now..."
+              : `Heard: “${liveTranscript}”`}
           </div>
         )}
 
@@ -1075,20 +1796,29 @@ Actions currently saved on the user's device: ${JSON.stringify(
           aria-label="Main navigation"
           className="flex flex-wrap sm:flex-nowrap bg-white/10 rounded-2xl p-1.5 border border-white/15 mb-6 shadow-md gap-1"
         >
-          {(["actions", "presets", "chat", "logs", "settings"] as const).map((tab) => (
+          {(
+            [
+              { id: "actions", label: "Actions" },
+              { id: "presets", label: "Presets" },
+              { id: "writer", label: "Macro Writer" },
+              { id: "chat", label: "Chat" },
+              { id: "logs", label: "Logs" },
+              { id: "settings", label: "Settings" },
+            ] as const
+          ).map((tab) => (
             <button
               type="button"
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              aria-label={`Switch to ${tab} tab`}
-              aria-current={activeTab === tab ? "page" : undefined}
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              aria-label={`Switch to ${tab.label} tab`}
+              aria-current={activeTab === tab.id ? "page" : undefined}
               className={`flex-1 min-w-[92px] py-3 px-2 rounded-xl text-base font-bold transition-all min-h-[50px] flex items-center justify-center cursor-pointer ${
-                activeTab === tab
+                activeTab === tab.id
                   ? "bg-[#ff4e00] text-white shadow-lg"
                   : "text-gray-200 hover:text-white hover:bg-white/5"
               }`}
             >
-              {tab.charAt(0).toUpperCase() + tab.slice(1)}
+              {tab.label}
             </button>
           ))}
         </nav>
@@ -1107,6 +1837,26 @@ Actions currently saved on the user's device: ${JSON.stringify(
               onSaveDrafts={setPresetDrafts}
               onSaveCustomPrompts={setPresetPrompts}
               onSwitchToPuter={switchBackToPuter}
+              onSwitchProvider={switchProvider}
+              onSpeak={speak}
+              onLog={logRun}
+              onPauseWakeListening={pauseWakeListening}
+              onResumeWakeListening={resumeWakeListening}
+            />
+          </div>
+
+          {/* Macro Writer Tab (kept mounted so templates, drafts & voice handle persist across tabs) */}
+          <div className={activeTab === "writer" ? "block" : "hidden"}>
+            <MacroWriter
+              ref={macroWriterRef}
+              aiConfig={aiConfig}
+              webhookBaseUrl={webhookBaseUrl}
+              isOnline={isOnline}
+              templates={macroTemplates}
+              savedDrafts={macroDrafts}
+              onSaveTemplates={setMacroTemplates}
+              onSaveDrafts={setMacroDrafts}
+              onSwitchProvider={switchProvider}
               onSpeak={speak}
               onLog={logRun}
               onPauseWakeListening={pauseWakeListening}
@@ -1124,8 +1874,10 @@ Actions currently saved on the user's device: ${JSON.stringify(
                   onClick={() => {
                     setEditingId(null);
                     setFormName("");
-                    setFormType("open_app");
+                    setFormType("macrodroid_webhook");
                     setFormTarget("");
+                    setFormWebhookText("");
+                    setAiDraftNotice(null);
                     setIsCreating(true);
                   }}
                   aria-label="Create new action"
@@ -1134,6 +1886,52 @@ Actions currently saved on the user's device: ${JSON.stringify(
                   <Plus className="w-5 h-5" /> New Action
                 </button>
               </div>
+
+              {pendingApproval && (
+                <div
+                  role="alertdialog"
+                  aria-label="Confirm Draft approval"
+                  className="rounded-2xl bg-amber-950/90 border border-amber-400/70 p-5 space-y-3 text-amber-50"
+                >
+                  <p className="text-lg font-bold text-amber-200">
+                    Confirm Approval: {pendingApproval.name}
+                  </p>
+                  <p className="text-base">
+                    Type: <strong>{ACTION_TYPE_LABELS[pendingApproval.type]}</strong> — Target:{" "}
+                    <span className="font-mono break-all">{pendingApproval.target}</span>
+                  </p>
+                  {pendingApproval.webhookText && (
+                    <p className="text-base">
+                      Text (<span className="font-mono">?text=</span>):{" "}
+                      <span className="font-mono break-all bg-black/40 px-2 py-0.5 rounded">
+                        {pendingApproval.webhookText}
+                      </span>
+                    </p>
+                  )}
+                  <p className="text-base text-amber-100">
+                    Say <strong>“yes, approve”</strong> to confirm, or say <strong>“cancel”</strong>.
+                  </p>
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => approveAction(pendingApproval.id)}
+                      className="px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-base min-h-[50px] cursor-pointer"
+                    >
+                      Yes, Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingApproval(null);
+                        setActionFeedback({ tone: "info", text: "Approval cancelled." });
+                      }}
+                      className="px-5 py-3 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-base min-h-[50px] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {actionFeedback && (
                 <div
@@ -1168,6 +1966,97 @@ Actions currently saved on the user's device: ${JSON.stringify(
                       ? "Edit Action (returns to Draft)"
                       : "Create New Action (starts as Draft)"}
                   </h3>
+
+                  {!editingId && (
+                    <div className="bg-black/40 border border-white/15 rounded-2xl p-4 space-y-3">
+                      <label
+                        htmlFor="ai-action-description"
+                        className="block text-base font-semibold text-white"
+                      >
+                        Describe your action in plain language (AI fills in a Draft)
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="ai-action-description"
+                          type="text"
+                          placeholder="e.g. Remind me to drink water, or open YouTube"
+                          value={aiActionPrompt}
+                          onChange={(e) => setAiActionPrompt(e.target.value)}
+                          onKeyDown={(e) =>
+                            e.key === "Enter" && void handleDraftActionWithAI()
+                          }
+                          className="flex-1 bg-black/50 border border-white/20 rounded-xl p-4 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[52px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleDraftActionWithAI()}
+                          disabled={isDraftingAction}
+                          className="px-5 py-3.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-60 text-white font-bold text-base min-h-[52px] cursor-pointer whitespace-nowrap"
+                        >
+                          {isDraftingAction ? "Drafting..." : "Fill Draft with AI"}
+                        </button>
+                      </div>
+                      {aiDraftNotice && (
+                        <div className="space-y-2">
+                          <p
+                            role="status"
+                            className={`text-base ${
+                              aiDraftNotice.tone === "error"
+                                ? "text-rose-200"
+                                : aiDraftNotice.tone === "success"
+                                ? "text-emerald-200"
+                                : "text-gray-200"
+                            }`}
+                          >
+                            {aiDraftNotice.text}
+                          </p>
+                          {aiDraftNotice.altProviderConfig && (
+                            <div className="space-y-2 pt-1">
+                              <p className="text-base font-semibold text-white">
+                                Nothing has been sent to{" "}
+                                {getProviderLabel(aiDraftNotice.altProviderConfig.provider)} yet. Switch and send this description now?
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = aiDraftNotice.altProviderConfig!;
+                                    const desc = aiDraftNotice.pendingDescription;
+                                    setAiDraftNotice(null);
+                                    switchProvider(next);
+                                    if (desc) void handleDraftActionWithAI(desc, next);
+                                  }}
+                                  className="px-4 py-2.5 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[46px] cursor-pointer"
+                                >
+                                  Yes, Switch to{" "}
+                                  {getProviderLabel(aiDraftNotice.altProviderConfig.provider)} &amp; Send
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = aiDraftNotice.altProviderConfig!;
+                                    setAiDraftNotice(null);
+                                    switchProvider(next);
+                                  }}
+                                  className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-base min-h-[46px] cursor-pointer"
+                                >
+                                  Switch Only
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setAiDraftNotice(null)}
+                                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-base min-h-[46px] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div>
                     <label
                       htmlFor="action-name"
@@ -1197,7 +2086,7 @@ Actions currently saved on the user's device: ${JSON.stringify(
                       onChange={(e) => setFormType(e.target.value as ActionType)}
                       className="w-full bg-black/50 border border-white/20 rounded-xl p-4 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[52px]"
                     >
-                      <option value="open_app">Open App</option>
+                      <option value="open_app">Open App (via MacroDroid Webhook)</option>
                       <option value="open_link">Open Link</option>
                       <option value="set_reminder">Set Reminder</option>
                       <option value="speak_text">Speak Text</option>
@@ -1219,12 +2108,39 @@ Actions currently saved on the user's device: ${JSON.stringify(
                       onChange={(e) => setFormTarget(e.target.value)}
                       className="w-full bg-black/50 border border-white/20 rounded-xl p-4 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[52px]"
                     />
-                    {formType === "macrodroid_webhook" && !webhookBaseUrl && (
-                      <p className="text-base text-amber-300 mt-2">
-                        Remember to add your personal MacroDroid webhook base address in the Settings tab.
+                    {formType === "open_app" && (
+                      <p className="text-base text-amber-200 mt-2">
+                        Web apps cannot reliably open Android apps with intent:// links, so Open App triggers your MacroDroid webhook instead.
                       </p>
                     )}
+                    {(formType === "macrodroid_webhook" || formType === "open_app") &&
+                      !webhookBaseUrl && (
+                        <p className="text-base text-amber-300 mt-2">
+                          Remember to add your personal MacroDroid webhook base address in the Settings tab.
+                        </p>
+                      )}
                   </div>
+                  {(formType === "macrodroid_webhook" || formType === "open_app") && (
+                    <div>
+                      <label
+                        htmlFor="action-webhook-text"
+                        className="block text-base font-semibold text-gray-200 mb-1.5"
+                      >
+                        Optional Text (<span className="font-mono">?text=</span> query parameter)
+                      </label>
+                      <input
+                        id="action-webhook-text"
+                        type="text"
+                        placeholder="Optional text to send URL-encoded with the webhook"
+                        value={formWebhookText}
+                        onChange={(e) => setFormWebhookText(e.target.value)}
+                        className="w-full bg-black/50 border border-white/20 rounded-xl p-4 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[52px]"
+                      />
+                      <p className="text-sm text-gray-300 mt-1.5">
+                        Shown clearly before approval. Changing this text returns the action to Draft.
+                      </p>
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-3 pt-2">
                     <button
                       type="button"
@@ -1238,6 +2154,8 @@ Actions currently saved on the user's device: ${JSON.stringify(
                       onClick={() => {
                         setIsCreating(false);
                         setEditingId(null);
+                        setFormWebhookText("");
+                        setAiDraftNotice(null);
                       }}
                       className="px-6 py-4 bg-white/10 text-white font-bold text-base rounded-xl hover:bg-white/20 transition-all min-h-[52px] cursor-pointer"
                     >
@@ -1284,6 +2202,14 @@ Actions currently saved on the user's device: ${JSON.stringify(
                         <p className="text-base text-gray-200 font-mono bg-black/35 px-3 py-1.5 rounded-lg break-all inline-block">
                           {action.target}
                         </p>
+                        {action.webhookText && (
+                          <p className="text-base text-gray-200">
+                            Text (<span className="font-mono text-gray-300">?text=</span>):{" "}
+                            <span className="font-mono bg-black/35 px-2.5 py-1 rounded-lg break-all inline-block">
+                              {action.webhookText}
+                            </span>
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
@@ -1317,6 +2243,7 @@ Actions currently saved on the user's device: ${JSON.stringify(
                             setFormName(action.name);
                             setFormType(action.type);
                             setFormTarget(action.target);
+                            setFormWebhookText(action.webhookText || "");
                           }}
                           aria-label={`Edit action ${action.name}`}
                           className="px-4 py-3 bg-white/10 text-white font-bold text-base rounded-xl hover:bg-white/20 transition-all min-h-[50px] cursor-pointer"
@@ -1369,14 +2296,36 @@ Actions currently saved on the user's device: ${JSON.stringify(
                       <p className="text-base leading-relaxed font-medium whitespace-pre-wrap">
                         {msg.text}
                       </p>
-                      {msg.canSwitchToPuter && aiConfig.provider !== "puter" && (
-                        <button
-                          type="button"
-                          onClick={switchBackToPuter}
-                          className="px-4 py-3 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[48px] transition-all cursor-pointer"
-                        >
-                          Switch back to Puter.js
-                        </button>
+                      {msg.altProviderConfig && (
+                        <div className="space-y-2.5 pt-1 border-t border-white/15">
+                          <p className="text-base text-white font-semibold">
+                            Nothing has been sent to{" "}
+                            {getProviderLabel(msg.altProviderConfig.provider)} yet. Switch to{" "}
+                            {getProviderLabel(msg.altProviderConfig.provider)} and send this message now?
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = msg.altProviderConfig!;
+                                const retry = msg.retryUserText;
+                                switchProvider(next);
+                                if (retry) void handleSendMessage(retry, next);
+                              }}
+                              className="px-4 py-2.5 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[46px] transition-all cursor-pointer"
+                            >
+                              Yes, Switch to{" "}
+                              {getProviderLabel(msg.altProviderConfig.provider)} &amp; Send
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => switchProvider(msg.altProviderConfig!)}
+                              className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-base min-h-[46px] transition-all cursor-pointer"
+                            >
+                              Switch Only
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
                   </motion.div>
@@ -1569,6 +2518,106 @@ Actions currently saved on the user's device: ${JSON.stringify(
                     {webhookNotice.text}
                   </p>
                 )}
+
+                {/* Short Voice-Guided MacroDroid Setup + Test Button */}
+                <div className="bg-black/40 border border-white/15 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h3 className="text-lg font-bold text-white">
+                      Quick Setup &amp; Test
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => startMacroDroidGuide(0)}
+                      className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-base min-h-[46px] cursor-pointer"
+                    >
+                      Start Voice Guide
+                    </button>
+                  </div>
+
+                  <ol className="space-y-2 text-base text-gray-200 list-decimal list-inside">
+                    {MACRODROID_SETUP_STEPS.map((stepText, idx) => (
+                      <li
+                        key={idx}
+                        className={`rounded-xl px-3 py-2 transition-all ${
+                          macroGuideStep === idx
+                            ? "bg-[#ff4e00]/25 border border-[#ff4e00]/60 text-white font-semibold"
+                            : ""
+                        }`}
+                      >
+                        {stepText.replace(/^Step \d+ of \d+:\s*/, "")}
+                      </li>
+                    ))}
+                  </ol>
+
+                  {macroGuideStep !== null && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => speak(MACRODROID_SETUP_STEPS[macroGuideStep])}
+                        className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-base min-h-[46px] cursor-pointer"
+                      >
+                        Repeat Step
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          macroGuideStep + 1 < MACRODROID_SETUP_STEPS.length
+                            ? startMacroDroidGuide(macroGuideStep + 1)
+                            : setMacroGuideStep(null)
+                        }
+                        className="px-4 py-2.5 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[46px] cursor-pointer"
+                      >
+                        {macroGuideStep + 1 < MACRODROID_SETUP_STEPS.length
+                          ? "Next Step"
+                          : "Done"}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-white/10 space-y-3">
+                    <label
+                      htmlFor="macrodroid-test-trigger"
+                      className="block text-base font-semibold text-gray-200"
+                    >
+                      Test Trigger Name
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="macrodroid-test-trigger"
+                        type="text"
+                        value={testTriggerName}
+                        onChange={(e) => setTestTriggerName(e.target.value)}
+                        placeholder="nexus_test"
+                        className="flex-1 bg-black/50 border border-white/20 rounded-xl p-3.5 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[50px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleTestWebhook()}
+                        disabled={isTestingWebhook}
+                        className="px-6 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-base min-h-[50px] cursor-pointer whitespace-nowrap"
+                      >
+                        {isTestingWebhook ? "Testing..." : "Test Webhook"}
+                      </button>
+                    </div>
+                    {testNotice && (
+                      <p
+                        role="status"
+                        className={`text-base font-medium ${
+                          testNotice.tone === "error"
+                            ? "text-rose-200"
+                            : testNotice.tone === "success"
+                            ? "text-emerald-200"
+                            : "text-amber-200"
+                        }`}
+                      >
+                        {testNotice.text}
+                      </p>
+                    )}
+                    <p className="text-sm text-gray-300">
+                      Voice commands: “Hey Nexus, MacroDroid setup”, “Next step”, “Repeat step”, or “Test webhook”.
+                    </p>
+                  </div>
+                </div>
               </section>
 
               {/* AI Provider Section */}
@@ -1590,12 +2639,30 @@ Actions currently saved on the user's device: ${JSON.stringify(
                   <select
                     id="ai-provider"
                     value={aiConfig.provider}
-                    onChange={(e) =>
-                      setAiConfig((prev) => ({
-                        ...prev,
-                        provider: e.target.value as AIProviderConfig["provider"],
-                      }))
-                    }
+                    onChange={(e) => {
+                      const nextProvider = e.target.value as AIProviderConfig["provider"];
+                      setAiConfig((prev) => {
+                        if (nextProvider === "puter") {
+                          return buildSwitchedToPuterConfig(prev);
+                        }
+                        if (
+                          prev.provider === "puter" &&
+                          prev.savedCustomProvider?.provider === nextProvider
+                        ) {
+                          return {
+                            provider: nextProvider,
+                            apiKey: prev.savedCustomProvider.apiKey,
+                            customBaseUrl: prev.savedCustomProvider.customBaseUrl,
+                            model: prev.savedCustomProvider.model,
+                            savedCustomProvider: prev.savedCustomProvider,
+                          };
+                        }
+                        return {
+                          ...prev,
+                          provider: nextProvider,
+                        };
+                      });
+                    }}
                     className="w-full bg-black/50 border border-white/20 rounded-xl p-4 text-base text-white focus:outline-none focus:border-[#ff4e00] min-h-[52px]"
                   >
                     <option value="puter">Puter.js (Default)</option>
@@ -1704,10 +2771,11 @@ Actions currently saved on the user's device: ${JSON.stringify(
                         type="button"
                         onClick={() => {
                           setAiConfig((prev) => ({
-                            ...prev,
+                            provider: prev.provider,
                             apiKey: "",
                             customBaseUrl: "",
                             model: "",
+                            savedCustomProvider: undefined,
                           }));
                           speak("API key deleted from this device.");
                         }}

@@ -30,7 +30,12 @@ import {
   ChevronUp,
   X,
 } from "lucide-react";
-import { AIProviderConfig, callAIModel } from "../aiProvider";
+import {
+  AIProviderConfig,
+  callAIModel,
+  getAlternateConfiguredProvider,
+  getProviderLabel,
+} from "../aiProvider";
 import {
   PRESET_CATEGORIES,
   PRESET_TASKS,
@@ -58,6 +63,7 @@ interface PresetTaskLibraryProps {
   onSaveDrafts: React.Dispatch<React.SetStateAction<PresetDraftRecord[]>>;
   onSaveCustomPrompts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   onSwitchToPuter: () => void;
+  onSwitchProvider: (nextConfig: AIProviderConfig) => void;
   onSpeak: (text: string) => void;
   onLog: (actionName: string, status: string) => void;
   onPauseWakeListening: () => boolean;
@@ -96,6 +102,7 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
       onSaveDrafts,
       onSaveCustomPrompts,
       onSwitchToPuter,
+      onSwitchProvider,
       onSpeak,
       onLog,
       onPauseWakeListening,
@@ -122,7 +129,8 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
     const [isGenerating, setIsGenerating] = useState(false);
     const [genError, setGenError] = useState<{
       text: string;
-      canSwitchToPuter?: boolean;
+      altConfig?: AIProviderConfig | null;
+      presetId?: string;
     } | null>(null);
 
     const [activeDraft, setActiveDraft] = useState<PresetDraftRecord | null>(null);
@@ -402,12 +410,17 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
       });
     };
 
-    const handleGenerateDraft = async (presetOverride?: PresetTask) => {
+    const handleGenerateDraft = async (
+      presetOverride?: PresetTask,
+      providerOverride?: AIProviderConfig
+    ) => {
       const preset =
         presetOverride ||
         PRESET_TASKS.find((p) => p.id === activePresetIdRef.current) ||
         null;
       if (!preset) return;
+
+      const providerToUse = providerOverride || aiConfigRef.current;
 
       setGenError(null);
       setNotice(null);
@@ -427,7 +440,7 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
       if (!navigator.onLine) {
         const msg =
           "You're offline right now, so I can't generate a draft. Nothing was sent or queued for later. Try again when you're back online.";
-        setGenError({ text: msg, canSwitchToPuter: false });
+        setGenError({ text: msg, altConfig: null });
         onLog(preset.name, "Blocked (Offline — not queued)");
         onSpeak(msg);
         return;
@@ -442,18 +455,23 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
       setIsGenerating(true);
 
       const systemPrompt = getPresetSystemPrompt(preset, flirtingRef.current);
-      const { text, error, canSwitchToPuter } = await callAIModel(
+      const { text, error } = await callAIModel(
         [{ role: "user", text: finalPrompt }],
         systemPrompt,
-        aiConfigRef.current
+        providerToUse
       );
 
       setIsGenerating(false);
 
       if (error) {
-        setGenError({ text: error, canSwitchToPuter });
+        const alt = getAlternateConfiguredProvider(providerToUse);
+        setGenError({ text: error, altConfig: alt, presetId: preset.id });
         onLog(preset.name, "Draft failed (AI error)");
-        onSpeak(error);
+        onSpeak(
+          alt
+            ? `${getProviderLabel(providerToUse.provider)} failed. Would you like to switch to ${getProviderLabel(alt.provider)} and send this request there? Nothing has been sent yet.`
+            : error
+        );
         return;
       }
 
@@ -1454,24 +1472,56 @@ export const PresetTaskLibrary = forwardRef<PresetLibraryHandle, PresetTaskLibra
 
           {genError && (
             <div
-              role="alert"
+              role="alertdialog"
+              aria-label="AI provider error"
               className="rounded-2xl bg-rose-950/85 border border-rose-400/60 p-5 space-y-3 text-rose-100"
             >
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-6 h-6 shrink-0 text-rose-300 mt-0.5" />
                 <p className="text-base leading-relaxed">{genError.text}</p>
               </div>
-              {genError.canSwitchToPuter && aiConfig.provider !== "puter" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSwitchToPuter();
-                    setGenError(null);
-                  }}
-                  className="px-5 py-3 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[48px] cursor-pointer"
-                >
-                  Switch back to Puter.js
-                </button>
+              {genError.altConfig && (
+                <div className="space-y-2.5">
+                  <p className="text-base font-semibold text-white">
+                    Nothing has been sent to {getProviderLabel(genError.altConfig.provider)} yet. Switch to {getProviderLabel(genError.altConfig.provider)} and send this draft request now?
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = genError.altConfig!;
+                        const targetPreset = PRESET_TASKS.find(
+                          (p) => p.id === genError.presetId
+                        );
+                        setGenError(null);
+                        onSwitchProvider(next);
+                        void handleGenerateDraft(targetPreset, next);
+                      }}
+                      className="px-5 py-3 rounded-xl bg-[#ff4e00] hover:bg-[#ff6321] text-white font-bold text-base min-h-[48px] cursor-pointer"
+                    >
+                      Yes, Switch to {getProviderLabel(genError.altConfig.provider)} &amp; Send
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = genError.altConfig!;
+                        setGenError(null);
+                        onSwitchProvider(next);
+                        if (next.provider === "puter") onSwitchToPuter();
+                      }}
+                      className="px-5 py-3 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-base min-h-[48px] cursor-pointer"
+                    >
+                      Switch Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGenError(null)}
+                      className="px-5 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-base min-h-[48px] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           )}

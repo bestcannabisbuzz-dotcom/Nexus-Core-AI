@@ -16,6 +16,8 @@ export const PUTER_KEYS = {
   messages: 'nexus_chat_history',
   presetDrafts: 'nexus_preset_drafts',
   presetPrompts: 'nexus_preset_prompts',
+  macroTemplates: 'nexus_macro_templates',
+  macroDrafts: 'nexus_macro_drafts',
 } as const;
 
 interface PuterKV {
