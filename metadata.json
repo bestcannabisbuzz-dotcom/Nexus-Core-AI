@@ -1,0 +1,6 @@
+{
+  "name": "Nexus Core AI",
+  "description": "A sexy, voice-enabled, hands-free AI life partner for users with mobility disabilities. Powered by Puter.js for free, persistent, and private assistance.",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
